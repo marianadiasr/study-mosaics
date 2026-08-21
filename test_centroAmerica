@@ -1,0 +1,1605 @@
+# -*- coding: utf-8 -*-
+"""
+
+by @Mariana Dias 
+mariana@arcplan.com.br
+Annual Landsat mosaics for 1:250,000 map sheets (MapBiomas-style).
+
+Builds one integer mosaic per map sheet per year, either from Collection 2
+Level 2 scenes (recommended) or from the ready-made 32-day composite product.
+
+Pipeline: periodic composites -> SMA -> cloud/shadow masking -> spectral and
+SMA indexes -> annual reduction -> slope and texture -> int16 export.
+
+Usage:
+    pip install earthengine-api
+    earthengine authenticate
+    python mosaic_32day_export.py
+
+Run with DRY_RUN = True first: it inspects a single tile and prints band
+counts, masking statistics and sample values without starting any task.
+"""
+
+import ee
+import sys
+import time
+
+# =============================================================================
+# 1. CONFIGURATION
+# =============================================================================
+
+CONFIG = {
+
+    # ---- Project and assets ------------------------------------------------
+    'EE_PROJECT': 'mapbiomas-mosaics',
+
+    # ---- Source ------------------------------------------------------------
+    # 'scenes'      builds periodic composites from C2 L2 scenes. Gives access
+    #               to QA_PIXEL and redundancy within each period.
+    # 'composite32' consumes the ready-made 32-day product. Cheaper, but it is
+    #               most-recent-on-top and has no QA_PIXEL. Test only.
+    'SOURCE_MODE': 'scenes',
+    'SOURCE_COLLECTION': 'LANDSAT/COMPOSITES/C02/T1_L2_32DAY',
+
+    # ---- Periodic composition (SOURCE_MODE='scenes' only) ------------------
+    # 'month'  12 calendar months
+    # 'days32' 12 windows of 32 days from January 1st (same temporal grid as
+    #          the Google product)
+    'PERIOD_MODE': 'month',
+
+    # 'median' per-band reduction, robust, MapBiomas default.
+    # 'medoid' picks the real observation closest to the median, preserving
+    #          spectral coherence. Matters for SMA/NDFI. More expensive.
+    'PERIOD_REDUCER': 'median',
+
+    # Periods with fewer scenes than this are dropped.
+    'MIN_SCENES_PER_PERIOD': 1,
+
+    # Per-scene cloud cover limit, in %.
+    'MAX_CLOUD_COVER': 80,
+
+    # Landsat 7 orbital drift: solar angles get too far from nominal.
+    'L7_MAX_YEAR': 2021,
+    'USE_L7_SLC_OFF': True,        # post-2003 L7 stripes are flagged as fill
+
+    # ETM+/TM -> OLI harmonization (Roy et al. 2016). Enable when a year mixes
+    # sensors and years are compared to each other. Off by default for
+    # MapBiomas parity.
+    'HARMONIZE_TO_OLI': False,
+    'OUTPUT_COLLECTION': 'projects/mapbiomas-mosaics/assets/LANDSAT/LULC/CENTRAL-AMERICA/mosaics-32days',
+    'GRID_ASSET': 'projects/mapbiomas-workspace/AUXILIAR/cim-world-1-250000',
+
+    # ---- Product identification -------------------------------------------
+    'TERRITORY': 'CENTRAL-AMERICA',
+    'VERSION': '1',
+    'SENSOR_TAG': 'L32D',
+    'COLLECTION_NUMBER': 1.0,
+
+    # ---- Years -------------------------------------------------------------
+    'YEARS': [
+        # 2024, 2013, 2020, 2000,
+        2013, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011,
+        2012, 2014, 2015, 2016, 2017, 2018, 2019, 2021, 2022, 2023, 2025, 2026
+    ],
+
+    # ---- Clipping ----------------------------------------------------------
+    # 'grid'   -> one image per 1:250,000 map sheet (recommended)
+    # 'region' -> a single image for REGION_LIMIT (test only)
+    'EXPORT_MODE': 'grid',
+    'BUFFER_SIZE': 100,            # metres of margin around each sheet
+    'REGION_LIMIT': [[-92.164, 18.980], [-92.164, 7.211],
+                     [-77.025, 7.211], [-77.025, 18.980]],
+
+    # ---- Scene-level QA_PIXEL masking (SOURCE_MODE='scenes' only) ----------
+    # Dilating per scene lets other scenes in the same period fill the hole
+    # during the median; dilating after composition only opens gaps.
+    'MASK_QA_CLOUD': True,
+    'MASK_QA_SHADOW': True,
+    'MASK_QA_SNOW': True,
+    'SCENE_CLOUD_DILATION': 3,     # 30 m pixels, per scene
+
+    # QA_RADSAT fires on bright roofs and sand, which turned urban areas into
+    # NoData. Reflectance is clamped instead of discarded.
+    'MASK_SATURATED': False,
+    'SR_CLAMP': [-0.2, 1.2],
+
+    # ---- Cloud masking -----------------------------------------------------
+    # cloudScore is a 0-100 brightness-derived score; higher means more
+    # cloud-like. Lowering the threshold makes the mask more aggressive.
+    'CLOUD_SCORE_THRESH': 15,
+
+    # SMA cloud fraction (endmember 4), 0-100. Catches haze and thin cirrus
+    # that brightness alone misses.
+    'SMA_CLOUD_THRESH': 15,
+
+    # Relative thermal test: clouds are much colder than the same pixel in its
+    # warmest month. Using the anomaly instead of an absolute threshold keeps
+    # the test altitude-independent. In Kelvin.
+    # 25 K rather than 15 K because bare soil has a large seasonal swing; the
+    # test also requires the pixel to be bright, since cold alone is not
+    # evidence of cloud.
+    'USE_THERMAL_TEST': True,
+    'THERMAL_DELTA_K': 25,
+    'BLUE_MIN_FOR_CLOUD': 1500,
+
+    # ---- Permanent bright surface guard (urban / bare soil) ---------------
+    # Clouds are transient; cities, sand, rock and bare soil are not. Without
+    # this, cloudScore flags bright soil as cloud (it scores ~30-40).
+    'USE_SURFACE_GUARD': True,
+
+    # Veto 1 - brightness anomaly against the pixel's own annual baseline.
+    # Measured separation: urban and bare soil sit at 50-100, haze at ~1200,
+    # thick cloud at 2800-3900.
+    'BRIGHTNESS_ANOMALY_DELTA': 800,
+    'BLUE_BASELINE_CAP': 2500,     # cap for chronically clouded pixels
+
+    # Veto 2 - SWIR dominance. Water droplets absorb SWIR, so clouds have
+    # nir >= swir1. Measured: soil 0.80, urban 0.86, thick cloud 1.44,
+    # haze 1.65.
+    'SWIR_RATIO_MIN': 0.90,
+
+    # Signature of permanently bright surfaces, used only to stop NoData holes
+    # from being widened over cities.
+    'BRIGHT_BLUE_MIN': 1200,        # 20th percentile of blue above this
+    'BRIGHT_SWIR_DOMINANCE': 1.15,  # nir_p25 <= swir1_p25 * this
+
+    # Cloud mask dilation ("cloud edge"), in 30 m pixels.
+    'CLOUD_DILATION_PIXELS': 4,
+
+    # Dilation of NoData inherited from the source. Fmask already cuts the
+    # cloud out, leaving a hole with a semi-transparent halo around it;
+    # expanding the hole removes the halo. Also replaces the scene-edge masks
+    # of the older workflow. Can stay low with SOURCE_MODE='scenes' (2);
+    # 'composite32' needs more (3).
+    'NODATA_EDGE_DILATION': 2,
+
+    # ---- Shadow masking (conservative, to preserve water) ------------------
+    # TDOM flags dark temporal outliers. Water is also dark, so this is the
+    # main risk of eating water surfaces.
+    'MASK_SHADOW': True,
+    'TDOM_ZSCORE_THRESH': -1.5,      # more negative = more conservative
+    'TDOM_SHADOW_SUM_THRESH': 3500,  # nir+swir1 at scale 10000
+    'SHADOW_DILATION_PIXELS': 1,
+
+    # Water protection: shadow masking is skipped over water.
+    'PROTECT_WATER': True,
+    'WATER_JRC_ASSET': 'JRC/GSW1_4/GlobalSurfaceWater',
+    'WATER_OCCURRENCE_THRESH': 20,   # JRC historical occurrence, %
+    'WATER_MNDWI_THRESH': 0.0,       # MNDWI of the year's own median
+    'WATER_BUFFER_PIXELS': 2,        # widens the mask to include shorelines
+
+    # ---- Seasonal composition ----------------------------------------------
+    'PERCENTILE_BAND': 'ndvi',       # 'ndwi' when targeting floodplains
+    'PERCENTILE_DRY': 25,
+    'PERCENTILE_WET': 75,
+
+    # ---- Extra bands -------------------------------------------------------
+    'ADD_MNDWI': True,             # not part of MapBiomas; useful for water
+    'KEEP_THERMAL': False,         # thermal is only a cloud helper
+    'ENTROPY_MODE': 'mapbiomas',   # 'mapbiomas' (int32 green_median) or
+                                   # 'quantized' (0-255, sharper texture)
+
+    # ---- Export ------------------------------------------------------------
+    'SCALE': 30,
+    'CRS': 'EPSG:4326',
+    'MAX_PIXELS': int(1e13),
+    'MAX_PENDING_TASKS': 2000,     # EE hard limit is 3000
+    'TASK_WAIT_SECONDS': 120,
+
+    # ---- Execution ---------------------------------------------------------
+    'DRY_RUN': False,              # True = inspect only, no export
+    'OVERWRITE': True,             # True = reprocess existing assets
+
+    # Sheet used by DRY_RUN. None falls back to the first one, which may be
+    # open ocean. Sheets with land: ND-16-Y-A (Guatemala/El Salvador),
+    # NC-17-Y-A (Costa Rica), ND-17-Z-C (Honduras/Nicaragua).
+    'DRY_RUN_GRID': 'ND-16-Y-A',
+}
+
+
+# 1:250,000 (CIM) map sheets covering Central America.
+GRID_NAMES = [
+
+    "ND-15-X-A",
+    "ND-15-X-B",
+    "ND-15-X-C",
+    "ND-15-X-D",
+    "ND-15-Z-A",
+    "ND-15-Z-B",
+    "NE-15-Z-B",
+    "NE-15-Z-C",
+    "NE-15-Z-D",
+    "NC-16-X-A",
+    "NC-16-X-B",
+    "NC-16-X-C",
+    "NC-16-X-D",
+    "NC-16-Z-A",
+    "NC-16-Z-B",
+    "ND-16-V-A",
+    "ND-16-V-B",
+    "ND-16-V-C",
+    "ND-16-V-D",
+    "ND-16-X-A",
+    "ND-16-X-B",
+    "ND-16-X-C",
+    "ND-16-X-D",
+    "ND-16-Y-A",
+    "ND-16-Y-B",
+    "ND-16-Y-D",
+    "ND-16-Z-A",
+    "ND-16-Z-B",
+    "ND-16-Z-C",
+    "ND-16-Z-D",
+    "NE-16-V-C",
+    "NE-16-V-D",
+    "NE-16-Y-A",
+    "NE-16-Y-B",
+    "NE-16-Y-C",
+    "NE-16-Y-D",
+    "NE-16-Z-C",
+    "NE-16-Z-D",
+    "NB-17-V-A",
+    "NB-17-V-B",
+    "NB-17-X-A",
+    "NB-17-X-B",
+    "NC-17-V-A",
+    "NC-17-V-C",
+    "NC-17-Y-A",
+    "NC-17-Y-B",
+    "NC-17-Y-C",
+    "NC-17-Y-D",
+    "NC-17-Z-A",
+    "NC-17-Z-B",
+    "NC-17-Z-C",
+    "NC-17-Z-D",
+    "ND-17-V-A",
+    "ND-17-V-C",
+    "ND-17-Y-A",
+    "ND-17-Y-C",
+    "NB-18-V-A",
+    "NC-18-Y-A",
+    "NC-18-Y-C"
+
+]
+
+
+# SMA endmembers, reflectance x10000.
+# Columns: blue, green, red, nir, swir1, swir2. Rows: gv, npv, soil, cloud.
+ENDMEMBERS = [
+    [119.0,  475.0,  169.0,  6250.0, 2399.0, 675.0],    # gv    - green vegetation
+    [1514.0, 1597.0, 1421.0, 3053.0, 7707.0, 1975.0],   # npv   - non-photosynthetic
+    [1799.0, 2479.0, 3158.0, 5437.0, 7707.0, 6646.0],   # soil
+    [4031.0, 8714.0, 7900.0, 8989.0, 7002.0, 6607.0],   # cloud
+]
+
+
+# Band groups are defined client-side on purpose: it avoids a hidden getInfo
+# per tile and keeps renames deterministic.
+SPECTRAL = ['blue', 'green', 'red', 'nir', 'swir1', 'swir2']
+SMA_FRACTIONS = ['gv', 'npv', 'soil', 'cloud', 'shade', 'gvs']
+SMA_INDEXES = ['ndfi', 'sefi', 'wefi', 'fns']
+SPECTRAL_INDEXES = ['cai', 'evi2', 'gcvi', 'hallcover', 'hallheigth',
+                    'ndvi', 'ndwi', 'pri', 'savi']
+
+
+# Collection 2 Level 2 sensors: useful year range, band mapping and thermal
+# band. TM/ETM+ use SR_B1..SR_B5/B7; OLI shifts everything by one because of
+# the coastal band.
+SENSORS = {
+    'LT05': {
+        'id': 'LANDSAT/LT05/C02/T1_L2',
+        'years': (1984, 2012),
+        'bands': ['SR_B1', 'SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B7', 'ST_B6'],
+        'oli': False,
+    },
+    'LE07': {
+        'id': 'LANDSAT/LE07/C02/T1_L2',
+        'years': (1999, 2024),
+        'bands': ['SR_B1', 'SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B7', 'ST_B6'],
+        'oli': False,
+    },
+    'LC08': {
+        'id': 'LANDSAT/LC08/C02/T1_L2',
+        'years': (2013, 2100),
+        'bands': ['SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B6', 'SR_B7', 'ST_B10'],
+        'oli': True,
+    },
+    'LC09': {
+        'id': 'LANDSAT/LC09/C02/T1_L2',
+        'years': (2021, 2100),
+        'bands': ['SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B6', 'SR_B7', 'ST_B10'],
+        'oli': True,
+    },
+}
+
+COMMON_BANDS = SPECTRAL + ['thermal']
+
+# Official Collection 2 Level 2 scaling factors.
+SR_SCALE, SR_OFFSET = 0.0000275, -0.2          # -> reflectance 0-1
+ST_SCALE, ST_OFFSET = 0.00341802, 149.0        # -> Kelvin
+
+# Roy et al. (2016) coefficients, ETM+/TM -> OLI, applied on reflectance 0-1.
+# Order: blue, green, red, nir, swir1, swir2.
+ROY_SLOPES = [0.9785, 0.9542, 0.9825, 1.0073, 1.0171, 0.9949]
+ROY_INTERCEPTS = [-0.0095, -0.0016, -0.0022, -0.0021, -0.0030, 0.0029]
+
+
+def build_band_groups(config):
+    """
+    Return (all_bands, reducers): the final band list and which reducer runs
+    over which bands.
+
+    Running all seven reducers over every band would produce ~180 output bands.
+    Median/dry/wet on everything plus min/max/amp/stdDev on a discriminating
+    subset cuts roughly 25% of the volume with no practical loss.
+    """
+    spectral_indexes = list(SPECTRAL_INDEXES)
+    if config['ADD_MNDWI']:
+        spectral_indexes = sorted(spectral_indexes + ['mndwi'])
+
+    all_bands = SPECTRAL + SMA_FRACTIONS + SMA_INDEXES + spectral_indexes
+    if config['KEEP_THERMAL']:
+        all_bands = all_bands + ['thermal']
+
+    # Subset that gets temporal variability statistics.
+    core = SPECTRAL + ['ndvi', 'ndwi', 'evi2', 'savi', 'ndfi',
+                       'gv', 'npv', 'soil', 'shade']
+
+    reducers = {
+        'median': all_bands,
+        'median_dry': all_bands,
+        'median_wet': all_bands,
+        'min': core,
+        'max': core,
+        'amp': core,
+        'stdDev': core,
+    }
+    return all_bands, reducers
+
+
+def blank_composite():
+    """
+    Fully masked template image carrying the correct band names.
+
+    A period with no valid scene makes median() return an image with no bands,
+    and the following .select(COMMON_BANDS) fails with "Band pattern 'blue' was
+    applied to an Image with no bands". Filtering by n_scenes does not help:
+    the select node is evaluated while the collection's band structure is
+    resolved, before the filter drops the image.
+
+    Merging this template into the window before reducing keeps the band
+    structure alive. Being fully masked, it never affects the result when real
+    scenes exist. setDefaultProjection keeps kernel operations working when a
+    whole year has no data.
+    """
+    return (ee.Image.constant([0] * len(COMMON_BANDS))
+            .rename(COMMON_BANDS)
+            .toFloat()
+            .updateMask(ee.Image(0))
+            .setDefaultProjection('EPSG:4326', None, 30))
+
+
+# =============================================================================
+# 2. PERIODIC COMPOSITES
+# =============================================================================
+
+def mask_qa_pixel(image, config):
+    """
+    Scene-level Collection 2 QA_PIXEL mask.
+
+    QA_PIXEL bits: 0 fill | 1 dilated cloud | 2 cirrus | 3 cloud |
+    4 cloud shadow | 5 snow | 6 clear | 7 water.
+
+    Bit 1 is already Fmask's own cloud edge and is dilated further here, per
+    scene, so the resulting hole can be filled by another scene of the same
+    period. QA_RADSAT is not applied by default (see MASK_SATURATED).
+    """
+    qa = image.select('QA_PIXEL')
+
+    # Bit 0: outside the imaged swath. Always removed.
+    valid = qa.bitwiseAnd(1 << 0).eq(0)
+
+    if config['MASK_QA_CLOUD']:
+        cloud = qa.bitwiseAnd(1 << 3).neq(0) \
+            .Or(qa.bitwiseAnd(1 << 1).neq(0)) \
+            .Or(qa.bitwiseAnd(1 << 2).neq(0))
+
+        if config['SCENE_CLOUD_DILATION'] > 0:
+            cloud = cloud.focal_max(
+                kernel=ee.Kernel.circle(
+                    radius=config['SCENE_CLOUD_DILATION'], units='pixels'))
+
+        valid = valid.And(cloud.Not())
+
+    if config['MASK_QA_SHADOW']:
+        valid = valid.And(qa.bitwiseAnd(1 << 4).eq(0))
+
+    if config['MASK_QA_SNOW']:
+        valid = valid.And(qa.bitwiseAnd(1 << 5).eq(0))
+
+    if config['MASK_SATURATED']:
+        valid = valid.And(image.select('QA_RADSAT').eq(0))
+
+    return image.updateMask(valid)
+
+
+def prepare_scene(image, sensor, config):
+    """
+    Raw scene -> reflectance 0-1, thermal in Kelvin, common band names.
+
+    Order matters: QA masking before scaling avoids propagating fill values,
+    and the clamp comes last so it does not interfere with the QA bits.
+    """
+    image = mask_qa_pixel(image, config)
+
+    optical = image.select(sensor['bands'][:6], SPECTRAL) \
+        .multiply(SR_SCALE).add(SR_OFFSET)
+
+    thermal = image.select([sensor['bands'][6]], ['thermal']) \
+        .multiply(ST_SCALE).add(ST_OFFSET)
+
+    if config['HARMONIZE_TO_OLI'] and not sensor['oli']:
+        optical = optical.multiply(ee.Image.constant(ROY_SLOPES)) \
+            .add(ee.Image.constant(ROY_INTERCEPTS)) \
+            .rename(SPECTRAL)
+
+    # Clamp instead of discard: out-of-range reflectance is usually saturation
+    # over very bright surfaces, and discarding it removed urban areas.
+    low, high = config['SR_CLAMP']
+    optical = optical.clamp(low, high)
+
+    return ee.Image(
+        optical.addBands(thermal).toFloat()
+        .copyProperties(image, ['system:time_start', 'SPACECRAFT_ID'])
+    )
+
+
+def load_scenes(year, geometry, config):
+    """Merge harmonized scenes from every sensor active in the given year."""
+    date_start = ee.Date.fromYMD(year, 1, 1)
+    date_end = ee.Date.fromYMD(year + 1, 1, 1)
+
+    collections = []
+
+    for name, sensor in SENSORS.items():
+        first, last = sensor['years']
+        if year < first or year > last:
+            continue
+        if name == 'LE07' and year > config['L7_MAX_YEAR']:
+            continue
+
+        scenes = ee.ImageCollection(sensor['id']) \
+            .filterDate(date_start, date_end) \
+            .filterBounds(geometry) \
+            .filter(ee.Filter.lt('CLOUD_COVER', config['MAX_CLOUD_COVER']))
+
+        if name == 'LE07' and not config['USE_L7_SLC_OFF']:
+            scenes = scenes.filterDate('1999-01-01', '2003-05-31')
+
+        collections.append(
+            scenes.map(lambda image, s=sensor: prepare_scene(image, s, config)))
+
+    if not collections:
+        # No active sensor this year. An empty collection would have no band
+        # structure and the "no bands" error would resurface downstream.
+        return ee.ImageCollection([blank_composite()])
+
+    merged = collections[0]
+    for collection in collections[1:]:
+        merged = merged.merge(collection)
+
+    return merged.select(COMMON_BANDS)
+
+
+def get_periods(year, config):
+    """Return the 12 period boundaries of the year as (start, end) ee.Date."""
+    periods = []
+
+    if config['PERIOD_MODE'] == 'days32':
+        origin = ee.Date.fromYMD(year, 1, 1)
+        for index in range(12):
+            start = origin.advance(index * 32, 'day')
+            periods.append((start, start.advance(32, 'day')))
+    else:
+        for month in range(1, 13):
+            start = ee.Date.fromYMD(year, month, 1)
+            periods.append((start, start.advance(1, 'month')))
+
+    return periods
+
+
+def medoid(collection):
+    """
+    Pick the real observation closest to the multispectral median.
+
+    A per-band median can take blue from one date and swir1 from another,
+    producing a spectral signature no scene ever had. That matters for spectral
+    unmixing (SMA/NDFI), which reads the pixel as a physical mixture. The
+    medoid avoids it at a higher cost, and with few clean observations it
+    degenerates into "pick the only good scene" - hence not the default.
+
+    The distance uses optical bands only; thermal in Kelvin would dominate.
+    """
+    median = collection.select(SPECTRAL).median()
+
+    def add_score(image):
+        distance = image.select(SPECTRAL).subtract(median).pow(2) \
+            .reduce(ee.Reducer.sum()).sqrt()
+        # qualityMosaic keeps the highest value, so distance enters negated.
+        return image.addBands(distance.multiply(-1).rename('medoid_score'))
+
+    return collection.map(add_score) \
+        .qualityMosaic('medoid_score') \
+        .select(COMMON_BANDS)
+
+
+def composite_by_period(scenes, year, config):
+    """
+    Reduce the scenes of each period to a single composite.
+
+    Unlike the ready-made product, which keeps the most recent scene and
+    discards earlier clean observations, each period becomes the median (or
+    medoid) of its valid scenes. Cirrus that escaped Fmask in one scene is
+    diluted by the others.
+
+    The two-stage reduction (scenes -> period -> year) also balances seasonal
+    weight: the dry season yields far more clean scenes, and without the
+    intermediate stage the annual median would be pulled towards dry conditions
+    by observation count alone.
+    """
+    periods = get_periods(year, config)
+    blank = blank_composite()
+    composites = []
+
+    for start, end in periods:
+        window = scenes.filterDate(start, end)
+
+        # Counted on the real window, before the merge, so the template is not
+        # reported as an observation.
+        count = window.size()
+
+        # Merging the fully masked template keeps the band structure when the
+        # window is empty; it never enters the reduction otherwise.
+        safe_window = window.merge(ee.ImageCollection([blank]))
+
+        if config['PERIOD_REDUCER'] == 'medoid':
+            composite = medoid(safe_window)
+        else:
+            composite = safe_window.median().select(COMMON_BANDS)
+
+        composites.append(composite.set({
+            'system:time_start': start.millis(),
+            'n_scenes': count,
+        }))
+
+    filtered = ee.ImageCollection.fromImages(composites) \
+        .filter(ee.Filter.gte('n_scenes', config['MIN_SCENES_PER_PERIOD']))
+
+    # A whole year with no scene (open-sea sheets, single-sensor years with
+    # coverage gaps) would leave the downstream reducers without any band
+    # structure. Returning the template lets the pipeline finish and produce an
+    # empty asset, which is a readable result.
+    return ee.ImageCollection(
+        ee.Algorithms.If(
+            filtered.size().gt(0),
+            filtered,
+            ee.ImageCollection([blank.set({
+                'system:time_start': ee.Date.fromYMD(year, 1, 1).millis(),
+                'n_scenes': 0,
+            })])
+        )
+    )
+
+
+def load_composite32(year, geometry, config):
+    """
+    Alternative source: the ready-made 32-day product.
+
+    Cheaper, but without QA_PIXEL and using most-recent-on-top composition.
+    Kept for comparison and quick tests.
+    """
+    date_start = ee.Date.fromYMD(year, 1, 1)
+    date_end = ee.Date.fromYMD(year + 1, 1, 1)
+
+    def scale(image):
+        # Already in reflectance 0-1, thermal in Kelvin.
+        return ee.Image(
+            image.select(SPECTRAL).toFloat()
+            .addBands(image.select('thermal').toFloat())
+            .copyProperties(image, ['system:time_start'])
+        ).set('n_scenes', 1)
+
+    loaded = ee.ImageCollection(config['SOURCE_COLLECTION']) \
+        .filterDate(date_start, date_end) \
+        .filterBounds(geometry) \
+        .select(COMMON_BANDS) \
+        .map(scale)
+
+    return ee.ImageCollection(
+        ee.Algorithms.If(
+            loaded.size().gt(0),
+            loaded,
+            ee.ImageCollection([blank_composite().set({
+                'system:time_start': date_start.millis(),
+                'n_scenes': 0,
+            })])
+        )
+    )
+
+
+def build_periodic_collection(year, geometry, config):
+    """
+    Single entry point for the source. Returns ~12 periodic composites with
+    COMMON_BANDS in reflectance 0-1, whatever the mode.
+    """
+    if config['SOURCE_MODE'] == 'composite32':
+        return load_composite32(year, geometry, config)
+
+    scenes = load_scenes(year, geometry, config)
+    return composite_by_period(scenes, year, config)
+
+
+# =============================================================================
+# 3. IMAGE HELPERS
+# =============================================================================
+
+def rescale(image, low, high):
+    """
+    Linear normalization to 0-1. Accepts low > high (inverted ramp), which the
+    NDSI snow test relies on.
+    """
+    return image.subtract(low).divide(ee.Number(high).subtract(low)).clamp(0, 1)
+
+
+def scale_bands(image):
+    """
+    Reflectance 0-1 -> scale 0-10000, the scale the SMA endmembers and the
+    cloudScore thresholds were calibrated on. Thermal stays in Kelvin.
+
+    Everything stays float; the integer conversion happens once, at the end.
+    """
+    optical = image.select(SPECTRAL).multiply(10000).toFloat()
+    thermal = image.select('thermal').toFloat()
+
+    return ee.Image(
+        optical.addBands(thermal)
+        .copyProperties(image, ['system:time_start', 'n_scenes'])
+    )
+
+
+def add_sma(image):
+    """
+    Spectral Mixture Analysis: gv, npv, soil and cloud fractions, plus shade
+    and gvs.
+
+    Runs before masking on purpose, since the 'cloud' fraction is one of the
+    cloud tests. Fractions do not change afterwards, as updateMask only removes
+    pixels.
+    """
+    fractions = (image.select(SPECTRAL)
+                 .unmix(ENDMEMBERS)
+                 .max(0)                      # negative fractions are meaningless
+                 .multiply(100)               # 0-100
+                 .rename(['gv', 'npv', 'soil', 'cloud'])
+                 .toFloat())
+
+    summed = fractions.select('gv') \
+        .add(fractions.select('npv')) \
+        .add(fractions.select('soil'))
+
+    # shade = distance from a 100% fraction sum.
+    shade = summed.subtract(100).abs().rename('shade').toFloat()
+
+    # gvs = gv normalized by the non-shaded total; max() guards the division.
+    gvs = fractions.select('gv') \
+        .divide(summed.max(1e-6)) \
+        .multiply(100) \
+        .rename('gvs') \
+        .toFloat()
+
+    return image.addBands(fractions).addBands(shade).addBands(gvs)
+
+
+def cloud_score(image):
+    """
+    Spectral cloud score, 0-100 (higher = more cloud-like). Takes the minimum
+    of four tests: bright in blue, bright across the visible, bright in the
+    infrared, and not snow (NDSI).
+    """
+    score = ee.Image(1.0)
+
+    # Clouds are reasonably bright in blue.
+    score = score.min(rescale(image.select('blue'), 1000, 3000))
+
+    # ... and across the visible.
+    visible = image.select('red').add(image.select('green')).add(image.select('blue'))
+    score = score.min(rescale(visible, 2000, 8000))
+
+    # ... and in the infrared.
+    infrared = image.select('nir').add(image.select('swir1')).add(image.select('swir2'))
+    score = score.min(rescale(infrared, 3000, 8000))
+
+    # Snow has high NDSI, clouds do not; the inverted ramp drops its score.
+    ndsi = image.normalizedDifference(['green', 'swir1'])
+    score = score.min(rescale(ndsi, 0.8, 0.6))
+
+    return score.multiply(100).rename('cloud_score')
+
+
+def build_surface_reference(collection, config):
+    """
+    Per-pixel annual statistics separating clouds from bright surfaces.
+
+    Clouds are transient, cities and bare soil are not, so each pixel is judged
+    against its own behaviour over the year instead of an absolute threshold.
+
+    Returns:
+      thermal_max     annual thermal maximum, basis of the cold anomaly test
+      blue_baseline   20th percentile of blue, i.e. the pixel when clean. A low
+                      percentile rather than the median, since even a
+                      half-clouded pixel usually has clean observations in the
+                      lower quintile. The cap keeps a chronically clouded pixel
+                      from raising its own baseline out of reach.
+      bright_surface  permanently bright surfaces (urban, sand, rock, bare
+                      soil): bright already in their darkest quintile and with
+                      a SWIR-dominant signature. Used only to veto NoData
+                      widening, not cloud detection.
+
+    Computed over the still-cloudy collection by necessity; the low percentiles
+    are precisely the ones robust to that contamination.
+    """
+    blue_low = collection.select('blue') \
+        .reduce(ee.Reducer.percentile([20])).rename('blue')
+
+    nir_low = collection.select('nir') \
+        .reduce(ee.Reducer.percentile([25])).rename('nir')
+
+    swir_low = collection.select('swir1') \
+        .reduce(ee.Reducer.percentile([25])).rename('swir1')
+
+    persistently_bright = blue_low.gte(config['BRIGHT_BLUE_MIN'])
+    swir_dominant = nir_low.lte(swir_low.multiply(config['BRIGHT_SWIR_DOMINANCE']))
+
+    return {
+        'thermal_max': collection.select('thermal').max(),
+        'blue_baseline': blue_low.min(config['BLUE_BASELINE_CAP']),
+        'bright_surface': persistently_bright.And(swir_dominant)
+                          .unmask(0).rename('bright'),
+    }
+
+
+def make_cloud_masker(config, reference):
+    """
+    Return the function that masks clouds and cloud edges in each composite.
+
+    Decision structure:
+        EVIDENCE  spectral score OR SMA cloud fraction OR (anomalously cold
+                  AND bright)
+        VETO      no brightness anomaly OR SWIR-dominant
+        EDGE      dilate the result, then add the source NoData halo
+
+    The vetoes exist because the evidence alone flags bare soil (score ~40) and
+    dense urban areas (~30) with a threshold of 15. Real clouds are anomalous
+    and have nir > swir1, so they survive both vetoes.
+
+    Every test is unmasked before entering the logic: a pixel without valid
+    thermal would otherwise propagate its mask over the whole image. Evidence
+    falls back to 0 (not cloud) and vetoes to 1 (no veto).
+    """
+    dilation = config['CLOUD_DILATION_PIXELS']
+    edge_dilation = config['NODATA_EDGE_DILATION']
+
+    thermal_max = reference['thermal_max']
+    blue_baseline = reference['blue_baseline']
+    bright_surface = reference['bright_surface']
+
+    def mask_clouds(image):
+        image = ee.Image(image)
+        blue = image.select('blue')
+
+        # ---------------- EVIDENCE ----------------
+        cloud = cloud_score(image).gte(config['CLOUD_SCORE_THRESH']).unmask(0)
+
+        # SMA cloud fraction: catches haze and thin cirrus.
+        cloud = cloud.Or(
+            image.select('cloud').gte(config['SMA_CLOUD_THRESH']).unmask(0))
+
+        # Cold anomaly, requiring the pixel to be bright as well: cold alone is
+        # just the wet season.
+        if config['USE_THERMAL_TEST']:
+            cold = thermal_max.subtract(image.select('thermal')) \
+                .gt(config['THERMAL_DELTA_K'])
+            cloud = cloud.Or(
+                cold.And(blue.gt(config['BLUE_MIN_FOR_CLOUD'])).unmask(0))
+
+        # ---------------- VETOES ----------------
+        if config['USE_SURFACE_GUARD']:
+
+            # Veto 1: the pixel must be brighter than its own annual baseline.
+            # A city is bright in all 12 composites, so its baseline rises with
+            # it and the anomaly never happens; a cloud over that same city
+            # still exceeds the baseline.
+            anomalous = blue.subtract(blue_baseline) \
+                .gt(config['BRIGHTNESS_ANOMALY_DELTA']).unmask(1)
+
+            # Veto 2: water droplets absorb SWIR, so clouds have nir >= swir1.
+            # Soil and masonry invert that relation.
+            swir_ok = image.select('nir') \
+                .divide(image.select('swir1').max(1e-6)) \
+                .gte(config['SWIR_RATIO_MIN']).unmask(1)
+
+            cloud = cloud.And(anomalous).And(swir_ok)
+
+        # ---------------- EDGE ----------------
+        # Widen what was just detected.
+        if dilation > 0:
+            cloud = cloud.focal_max(
+                kernel=ee.Kernel.circle(radius=dilation, units='pixels'))
+
+        # Widen the NoData already left by Fmask: the cloud hole is cut out and
+        # the semi-transparent halo sits right next to it. Also handles swath
+        # edges. Bright roofs and sand saturate the sensor and come out masked
+        # at the source, so the halo is not applied over permanently bright
+        # surfaces - widening those holes ate the surrounding city.
+        if edge_dilation > 0:
+            halo = image.select('nir').mask().Not().focal_max(
+                kernel=ee.Kernel.circle(radius=edge_dilation, units='pixels'))
+            if config['USE_SURFACE_GUARD']:
+                halo = halo.And(bright_surface.Not())
+            cloud = cloud.Or(halo)
+
+        return image.updateMask(cloud.Not())
+
+    return mask_clouds
+
+
+def build_water_mask(collection, config):
+    """
+    Water mask used to protect water from shadow masking.
+
+    Two sources OR'd together: JRC Global Surface Water occurrence (permanent
+    water bodies, high confidence) and the MNDWI of the year's own median (new
+    reservoirs, shifted river courses, floodplains the JRC misses). The final
+    buffer includes the shoreline, where confusion with shadow is worst.
+    """
+    occurrence = ee.Image(config['WATER_JRC_ASSET']).select('occurrence').unmask(0)
+    water_jrc = occurrence.gte(config['WATER_OCCURRENCE_THRESH'])
+
+    median = collection.select(['green', 'swir1']).median()
+    mndwi = median.normalizedDifference(['green', 'swir1'])
+    water_index = mndwi.gt(config['WATER_MNDWI_THRESH']).unmask(0)
+
+    water = water_jrc.Or(water_index)
+
+    if config['WATER_BUFFER_PIXELS'] > 0:
+        water = water.focal_max(
+            kernel=ee.Kernel.circle(
+                radius=config['WATER_BUFFER_PIXELS'], units='pixels'))
+
+    return water.rename('water')
+
+
+def make_shadow_masker(collection, config, water_mask):
+    """
+    TDOM (Temporal Dark Outlier Mask).
+
+    Only the purely temporal part of the original MapBiomas TDOM survives here
+    (the rest needed per-scene solar angles), and it works well because there
+    are ~12 composites per year to estimate the per-pixel mean and deviation.
+
+    Deliberately conservative: stricter z-score and darkness thresholds, water
+    explicitly excluded, and focal_min before focal_max so isolated noise is
+    removed rather than widened.
+
+    Statistics are computed on the already cloud-free collection; otherwise
+    clouds would inflate the mean and nearly every clean pixel would look like
+    a dark outlier.
+    """
+    ir_bands = ['nir', 'swir1']
+
+    ir_mean = collection.select(ir_bands).mean()
+    ir_std = collection.select(ir_bands).reduce(ee.Reducer.stdDev()).rename(ir_bands)
+
+    def mask_shadows(image):
+        image = ee.Image(image)
+
+        # Negative z-score = darker than usual for that pixel.
+        z_score = image.select(ir_bands).subtract(ir_mean).divide(ir_std.max(1e-6))
+
+        ir_sum = image.select(ir_bands).reduce(ee.Reducer.sum())
+
+        # Requires BOTH bands dark (eq(2)) and absolute darkness.
+        shadow = z_score.lt(config['TDOM_ZSCORE_THRESH']) \
+            .reduce(ee.Reducer.sum()) \
+            .eq(2) \
+            .And(ir_sum.lt(config['TDOM_SHADOW_SUM_THRESH']))
+
+        if config['PROTECT_WATER']:
+            shadow = shadow.And(water_mask.Not())
+
+        # Erode first (kills isolated pixels), then dilate slightly.
+        shadow = shadow.focal_min(1)
+        if config['SHADOW_DILATION_PIXELS'] > 0:
+            shadow = shadow.focal_max(
+                kernel=ee.Kernel.circle(
+                    radius=config['SHADOW_DILATION_PIXELS'], units='pixels'))
+
+        return image.updateMask(shadow.unmask(0).Not())
+
+    return mask_shadows
+
+
+def add_spectral_indexes(image, config):
+    """
+    Spectral indexes, computed on reflectance 0-1 and never on the 0-10000
+    scale: SAVI, EVI2 and the Hall indexes have additive constants that only
+    make sense in 0-1.
+
+    Output convention, chosen to fit int16:
+      normalized indexes  -> (x + 1) * 1000, range 0-2000
+      ratios (cai, gcvi)  -> clamped before scaling
+      hall cover/height   -> x * 1000 (the MapBiomas x10000 overflows int16)
+    """
+    r = image.select(SPECTRAL).divide(10000)
+
+    blue = r.select('blue')
+    green = r.select('green')
+    red = r.select('red')
+    nir = r.select('nir')
+    swir1 = r.select('swir1')
+    swir2 = r.select('swir2')
+
+    def to_index(img, name):
+        """(x + 1) * 1000, integer-friendly while keeping negative values."""
+        return img.add(1).multiply(1000).rename(name).toFloat()
+
+    # --- normalized ---
+    ndvi = to_index(r.normalizedDifference(['nir', 'red']), 'ndvi')
+    ndwi = to_index(r.normalizedDifference(['nir', 'swir1']), 'ndwi')   # Gao
+    pri = to_index(r.normalizedDifference(['blue', 'green']), 'pri')
+
+    # --- with additive constants (require reflectance 0-1) ---
+    savi = to_index(
+        nir.subtract(red).multiply(1.5).divide(nir.add(red).add(0.5)), 'savi')
+
+    evi2 = to_index(
+        nir.subtract(red).multiply(2.5)
+        .divide(nir.add(red.multiply(2.4)).add(1)), 'evi2')
+
+    # --- ratios, clamped so a vanishing denominator cannot blow up ---
+    cai = to_index(swir2.divide(swir1.max(1e-6)).clamp(-1, 10), 'cai')
+    gcvi = to_index(nir.divide(green.max(1e-6)).subtract(1).clamp(-1, 30), 'gcvi')
+
+    # --- Hall canopy cover and height estimates ---
+    hallcover = red.multiply(-0.017) \
+        .subtract(nir.multiply(0.007)) \
+        .subtract(swir2.multiply(0.079)) \
+        .add(5.22) \
+        .clamp(-30, 30).multiply(1000).rename('hallcover').toFloat()
+
+    hallheigth = red.multiply(-0.039) \
+        .subtract(nir.multiply(0.011)) \
+        .subtract(swir1.multiply(0.026)) \
+        .add(4.13) \
+        .clamp(-30, 30).multiply(1000).rename('hallheigth').toFloat()
+
+    image = image.addBands(ee.Image.cat([ndvi, ndwi, pri, savi, evi2, cai,
+                                         gcvi, hallcover, hallheigth]))
+
+    if config['ADD_MNDWI']:
+        # MNDWI (green/swir1) beats the MapBiomas NDWI for open water.
+        mndwi = to_index(r.normalizedDifference(['green', 'swir1']), 'mndwi')
+        image = image.addBands(mndwi)
+
+    return image
+
+
+def add_sma_indexes(image):
+    """NDFI, SEFI, WEFI and FNS, all rescaled to 0-200 (100 = zero)."""
+    gv = image.select('gv')
+    npv = image.select('npv')
+    soil = image.select('soil')
+    gvs = image.select('gvs')
+    shade = image.select('shade')
+
+    def normalized(a, b, name):
+        """(a - b) / (a + b), rescaled to 0-200."""
+        denominator = a.add(b).max(1e-6)
+        return a.subtract(b).divide(denominator) \
+            .multiply(100).add(100).rename(name).toFloat()
+
+    summed = gv.add(npv).add(soil).max(1e-6)
+
+    ndfi = normalized(gvs, npv.add(soil), 'ndfi')
+    sefi = normalized(gv.add(npv).divide(summed).multiply(100), soil, 'sefi')
+    wefi = normalized(gv.add(npv), soil.add(shade), 'wefi')
+    fns = normalized(gv.add(shade), soil, 'fns')
+
+    return image.addBands(ee.Image.cat([ndfi, sefi, wefi, fns]))
+
+
+# =============================================================================
+# 4. ANNUAL MOSAIC
+# =============================================================================
+
+def build_mosaic(collection, all_bands, reducers, config):
+    """
+    Reduce the ~12 periodic composites to a single annual mosaic.
+
+    Statistics (MapBiomas convention):
+        *_median      annual median
+        *_median_dry  median of periods below the 25th NDVI percentile
+        *_median_wet  median of periods above the 75th NDVI percentile
+        *_min *_max   extremes
+        *_amp         amplitude (max - min), separates annual crops from
+                      natural vegetation
+        *_stdDev      temporal variability
+
+    Uses updateMask rather than mask() for the dry/wet subsets: mask() replaces
+    the existing mask and would bring back already removed cloud pixels, while
+    updateMask intersects.
+    """
+    reference = config['PERCENTILE_BAND']
+
+    # Per-pixel seasonal thresholds over the year's series.
+    p_dry = collection.select([reference]) \
+        .reduce(ee.Reducer.percentile([config['PERCENTILE_DRY']])) \
+        .rename([reference])
+
+    p_wet = collection.select([reference]) \
+        .reduce(ee.Reducer.percentile([config['PERCENTILE_WET']])) \
+        .rename([reference])
+
+    collection_dry = collection.map(
+        lambda image: image.updateMask(image.select([reference]).lte(p_dry)))
+
+    collection_wet = collection.map(
+        lambda image: image.updateMask(image.select([reference]).gte(p_wet)))
+
+    parts = []
+
+    # Annual median. The reducer already suffixes bands with '_median'.
+    parts.append(collection.select(reducers['median']).reduce(ee.Reducer.median()))
+
+    # Seasonal medians need an explicit rename, since the reducer would suffix
+    # them with '_median' instead of '_median_dry'/'_median_wet'.
+    parts.append(
+        collection_dry.select(reducers['median_dry'])
+        .reduce(ee.Reducer.median())
+        .rename([b + '_median_dry' for b in reducers['median_dry']]))
+
+    parts.append(
+        collection_wet.select(reducers['median_wet'])
+        .reduce(ee.Reducer.median())
+        .rename([b + '_median_wet' for b in reducers['median_wet']]))
+
+    mosaic_min = collection.select(reducers['min']).reduce(ee.Reducer.min())
+    mosaic_max = collection.select(reducers['max']).reduce(ee.Reducer.max())
+
+    parts.append(mosaic_min)
+    parts.append(mosaic_max)
+    parts.append(
+        mosaic_max.subtract(mosaic_min)
+        .rename([b + '_amp' for b in reducers['amp']]))
+    parts.append(collection.select(reducers['stdDev']).reduce(ee.Reducer.stdDev()))
+
+    return ee.Image.cat(parts)
+
+
+def add_slope(image):
+    """
+    Slope in hundredths of a degree (x100), from ALOS AW3D30 V1_1.
+    Newer alternatives: 'JAXA/ALOS/AW3D30/V3_2' (DSM band) or
+    'USGS/SRTMGL1_003'.
+    """
+    terrain = ee.Image('JAXA/ALOS/AW3D30_V1_1').select('AVE')
+    slope = ee.Terrain.slope(terrain).multiply(100).rename('slope').toFloat()
+    return image.addBands(slope)
+
+
+def add_entropy(image, config):
+    """
+    Local entropy texture of the green band, 11x11 window.
+
+    'mapbiomas'  original behaviour: entropy of green_median as int32 on the
+                 0-10000 scale. With 10001 levels entropy saturates near
+                 log2(121) over most textured areas.
+    'quantized'  requantizes to 0-255 first, which is far more discriminating
+                 but not comparable with older MapBiomas mosaics. Use only if
+                 the classifier is retrained.
+    """
+    green = image.select('green_median')
+
+    if config['ENTROPY_MODE'] == 'quantized':
+        green = green.clamp(0, 5000).divide(5000).multiply(255).toUint8()
+    else:
+        green = green.toInt32()
+
+    entropy = green.entropy(ee.Kernel.square(radius=5)) \
+        .multiply(100) \
+        .rename('green_median_texture') \
+        .toFloat()
+
+    return image.addBands(entropy)
+
+
+def to_integer(image):
+    """
+    Final integer conversion, done once at the end.
+
+    int16 covers every range in the product: reflectance x10000 (~16000),
+    indexes (x+1)*1000 (~31000 for gcvi, the worst case), SMA fractions 0-100
+    and SMA indexes 0-200, slope x100 (~9000), plus derived amplitudes and
+    deviations. The clamp saturates outliers instead of letting them wrap
+    around silently.
+    """
+    return image.clamp(-32768, 32767).toInt16()
+
+
+# =============================================================================
+# 5. FULL PIPELINE FOR ONE YEAR / ONE GEOMETRY
+# =============================================================================
+
+def process(year, geometry, all_bands, reducers, config):
+    """
+    Run the whole chain. Order matters:
+
+      1. filter and scale
+      2. SMA (must come first: the 'cloud' fraction is one of the tests)
+      3. cloud and cloud-edge masking
+      4. shadow masking (statistics only make sense without clouds)
+      5. spectral and SMA indexes (over already clean pixels)
+      6. annual reduction
+      7. slope and texture (depend on the mosaic, not on the collection)
+      8. types and metadata
+
+    Returns (mosaic, stages), where stages keeps the collection at each masking
+    step so DRY_RUN can measure how much data each mask removes.
+    """
+    date_start = ee.Date.fromYMD(year, 1, 1)
+
+    # --- 1. Periodic composites --------------------------------------------
+    # filterBounds is mandatory in both modes: with 'scenes' it avoids scanning
+    # the whole catalogue, with 'composite32' it avoids paying for the global
+    # composition, which is computed on demand and bills project EECU.
+    collection = build_periodic_collection(year, geometry, config)
+
+    # Everything below works on the 0-10000 scale.
+    collection = collection.map(scale_bands)
+
+    # Per-pixel annual reference: thermal maximum, brightness baseline and
+    # permanently bright surface mask. These allow judging each composite
+    # against the pixel's own behaviour instead of an absolute threshold.
+    reference = build_surface_reference(collection, config)
+
+    # --- 2. SMA -------------------------------------------------------------
+    collection = collection.map(add_sma)
+
+    # Keep the raw stage for the DRY_RUN mask audit.
+    stages = {'raw': collection}
+    stages['_reference'] = reference
+    stages['_n_scenes'] = collection.aggregate_array('n_scenes')
+
+    # --- 3. Clouds and cloud edges -----------------------------------------
+    collection = collection.map(make_cloud_masker(config, reference))
+    stages['cloud_masked'] = collection
+
+    # --- 4. Shadows, preserving water --------------------------------------
+    if config['MASK_SHADOW']:
+        water_mask = build_water_mask(collection, config)
+        collection = collection.map(
+            make_shadow_masker(collection, config, water_mask))
+        stages['shadow_masked'] = collection
+
+    # --- 5. Indexes ---------------------------------------------------------
+    collection = collection.map(lambda image: add_spectral_indexes(image, config))
+    collection = collection.map(add_sma_indexes)
+
+    # Fixed band order and uniform float: EE reducers reject collections with
+    # mixed band types, and this select guarantees the rename order.
+    collection = collection.select(all_bands).map(lambda image: image.toFloat())
+
+    # --- 6. Mosaic ----------------------------------------------------------
+    mosaic = build_mosaic(collection, all_bands, reducers, config)
+
+    # --- 7. Context bands ---------------------------------------------------
+    mosaic = add_entropy(mosaic, config)
+    mosaic = add_slope(mosaic)
+
+    # --- 8. Integers and metadata ------------------------------------------
+    mosaic = to_integer(mosaic)
+
+    mosaic = mosaic.set({
+        'year': year,
+        'collection': config['COLLECTION_NUMBER'],
+        'version': config['VERSION'],
+        'territory': config['TERRITORY'],
+        'satellite': config['SENSOR_TAG'],
+        'source_mode': config['SOURCE_MODE'],
+        'period_mode': config['PERIOD_MODE'],
+        'period_reducer': config['PERIOD_REDUCER'],
+        'cloud_score_thresh': config['CLOUD_SCORE_THRESH'],
+        'sma_cloud_thresh': config['SMA_CLOUD_THRESH'],
+        'cloud_dilation_px': config['CLOUD_DILATION_PIXELS'],
+        'nodata_edge_dilation_px': config['NODATA_EDGE_DILATION'],
+        'shadow_masked': 1 if config['MASK_SHADOW'] else 0,
+        'water_protected': 1 if config['PROTECT_WATER'] else 0,
+        'system:time_start': date_start.millis(),
+    })
+
+    stages['final'] = collection
+
+    return mosaic, stages
+
+
+# =============================================================================
+# 6. EXPORT INFRASTRUCTURE
+# =============================================================================
+
+def ensure_collection(asset_id):
+    """Create the output ImageCollection if it does not exist yet."""
+    try:
+        ee.data.getAsset(asset_id)
+        print('Output collection found: {}'.format(asset_id))
+    except Exception:
+        ee.data.createAsset({'type': 'IMAGE_COLLECTION'}, asset_id)
+        print('Output collection created: {}'.format(asset_id))
+
+
+def list_existing_assets(asset_id):
+    """List existing assets once, with pagination, instead of one getInfo per
+    sheet and year inside the loop."""
+    existing = set()
+    page_token = None
+    try:
+        while True:
+            request = {'parent': asset_id}
+            if page_token:
+                request['pageToken'] = page_token
+            response = ee.data.listAssets(request)
+            for asset in response.get('assets', []):
+                existing.add(asset['id'].split('/')[-1])
+            page_token = response.get('nextPageToken')
+            if not page_token:
+                break
+    except Exception as error:
+        print('Warning: could not list existing assets ({})'.format(error))
+    return existing
+
+
+def count_pending_tasks():
+    """Count PENDING/RUNNING tasks, to stay below the EE limit of 3000."""
+    try:
+        operations = ee.data.listOperations()
+        return sum(
+            1 for operation in operations
+            if operation.get('metadata', {}).get('state') in ('PENDING', 'RUNNING')
+        )
+    except Exception:
+        return 0
+
+
+def wait_for_slot(config):
+    """Hold the loop while the task queue is full."""
+    while count_pending_tasks() >= config['MAX_PENDING_TASKS']:
+        print('  queue full, waiting {}s...'.format(config['TASK_WAIT_SECONDS']))
+        time.sleep(config['TASK_WAIT_SECONDS'])
+
+
+def get_geometries(config):
+    """
+    Return [(name, ee.Geometry), ...].
+
+    Geometries stay as server-side objects; Export.image.toAsset accepts
+    ee.Geometry directly, which avoids one round trip per task.
+    """
+    if config['EXPORT_MODE'] == 'region':
+        return [('REGION', ee.Geometry.Polygon([config['REGION_LIMIT']], None, False))]
+
+    grids = ee.FeatureCollection(config['GRID_ASSET']) \
+        .filter(ee.Filter.inList('name', GRID_NAMES))
+
+    geometries = []
+    for name in GRID_NAMES:
+        geometry = ee.Feature(
+            grids.filter(ee.Filter.eq('name', name)).first()
+        ).geometry().buffer(config['BUFFER_SIZE']).bounds()
+        geometries.append((name, geometry))
+
+    return geometries
+
+
+def build_asset_name(name, year, config):
+    """TERRITORY-SHEET-YEAR-SENSOR-VERSION (MapBiomas convention)."""
+    return '{}-{}-{}-{}-{}'.format(
+        config['TERRITORY'], name, year, config['SENSOR_TAG'], config['VERSION'])
+
+
+def inspect(year, grid_name, geometry, mosaic, stages, config):
+    """
+    DRY_RUN mode: validate a single tile before submitting hundreds of tasks.
+
+    The question that matters is not whether the bands exist but how many valid
+    observations survive each mask, so the audit below reports the mean number
+    of valid composites per pixel at each stage.
+
+    Reading the output:
+        raw            ~12 (one composite per period)
+        cloud_masked   ideally 6-10 in the tropics. Below 4 the cloud mask is
+                       too aggressive -> raise CLOUD_SCORE_THRESH and
+                       SMA_CLOUD_THRESH, or lower NODATA_EDGE_DILATION.
+        shadow_masked  should drop little (under ~15%). A large drop means TDOM
+                       is eating water or shaded terrain -> make
+                       TDOM_ZSCORE_THRESH more negative.
+
+    If urban areas or bare soil are turning into NoData, check 'bright_fraction':
+    near zero on a sheet that does contain cities means the surface guard is
+    not recognizing them -> lower BRIGHT_BLUE_MIN.
+
+    Everything is resolved in a single getInfo call.
+    """
+    print('\n--- INSPECTION (DRY_RUN) ---')
+    print('Sheet: {}  |  Year: {}'.format(grid_name, year))
+
+    requests = {}
+
+    requests['bounds'] = geometry.bounds().coordinates()
+
+    # ALOS AW3D30 does not cover the ocean, so it works as a land test that is
+    # independent of any cloud mask. Near zero means the tile is open sea and
+    # everything else will come back as None.
+    requests['land_fraction'] = ee.Image('JAXA/ALOS/AW3D30_V1_1') \
+        .select('AVE').mask().unmask(0) \
+        .reduceRegion(ee.Reducer.mean(), geometry, 1000,
+                      maxPixels=int(1e9), bestEffort=True).get('AVE')
+
+    # Mask audit, stage by stage. Keys starting with '_' are not collections.
+    for label, collection in stages.items():
+        if label.startswith('_'):
+            continue
+        requests['obs_' + label] = collection.select(['nir']).count() \
+            .unmask(0).rename('n') \
+            .reduceRegion(ee.Reducer.mean(), geometry, 1000,
+                          maxPixels=int(1e9), bestEffort=True).get('n')
+
+    # Final mosaic values, with the valid pixel count next to the mean: the
+    # mean alone cannot tell "low value" from "almost fully masked".
+    band_names = mosaic.bandNames()
+    sample_bands = ['blue_median', 'nir_median', 'ndvi_median', 'ndfi_median',
+                    'ndvi_median_dry', 'ndvi_median_wet', 'ndvi_amp', 'slope']
+    sample_bands = [b for b in sample_bands
+                    if b in band_names.getInfo()]
+
+    requests['sample'] = mosaic.select(sample_bands).reduceRegion(
+        reducer=ee.Reducer.mean().combine(ee.Reducer.count(), sharedInputs=True),
+        geometry=geometry,
+        scale=500,
+        maxPixels=int(1e9),
+        bestEffort=True,
+    )
+
+    requests['n_bands'] = band_names.size()
+
+    # Scenes that went into each period's median: tells whether the periodic
+    # composition had enough material to be robust.
+    requests['n_scenes'] = stages['_n_scenes']
+
+    # Share of the sheet classified as permanently bright surface.
+    if config['USE_SURFACE_GUARD']:
+        requests['bright_fraction'] = stages['_reference']['bright_surface'] \
+            .reduceRegion(ee.Reducer.mean(), geometry, 300,
+                          maxPixels=int(1e9), bestEffort=True).get('bright')
+
+    print('Source: {} | period: {} | reducer: {}'.format(
+        config['SOURCE_MODE'], config['PERIOD_MODE'], config['PERIOD_REDUCER']))
+    print('Querying the server...')
+    result = ee.Dictionary(requests).getInfo()
+
+    # ---- extent and land ---------------------------------------------------
+    coords = result['bounds'][0]
+    lons = [c[0] for c in coords]
+    lats = [c[1] for c in coords]
+    print('Extent: lon {:.2f} to {:.2f} | lat {:.2f} to {:.2f}'.format(
+        min(lons), max(lons), min(lats), max(lats)))
+
+    land = result.get('land_fraction') or 0
+    print('Land fraction (ALOS): {:.1%}'.format(land))
+    if land < 0.02:
+        print('\n  >>> THIS SHEET IS ESSENTIALLY ALL OCEAN. <<<')
+        print('  Every value will be None, and that is not a masking problem.')
+        print('  Pick a DRY_RUN_GRID that contains land.')
+        print('--- END OF INSPECTION ---\n')
+        return
+
+    # ---- scenes per period -------------------------------------------------
+    scenes = result.get('n_scenes') or []
+    if scenes and config['SOURCE_MODE'] == 'scenes':
+        print('\nScenes per period ({} periods with data): {}'.format(
+            len(scenes), scenes))
+        print('  year total: {} | median per period: {}'.format(
+            sum(scenes), sorted(scenes)[len(scenes) // 2]))
+        thin = sum(1 for n in scenes if n < 2)
+        if thin:
+            print('  {} period(s) with a single scene: the median filters'
+                  ' nothing there.'.format(thin))
+            print('  Consider PERIOD_MODE = "days32" (wider window) or a higher'
+                  ' MAX_CLOUD_COVER.')
+        if len(scenes) < 8:
+            print('  WARNING: fewer than 8 periods with data. The annual median'
+                  ' and the dry/wet split become weak.')
+        if len(scenes) < 12:
+            print('  {} month(s) had no valid scene at all.'.format(
+                12 - len(scenes)))
+
+    print('\nValid observations per pixel (sheet mean):')
+    order = ['raw', 'cloud_masked', 'shadow_masked', 'final']
+    previous = None
+    for label in order:
+        value = result.get('obs_' + label)
+        if value is None:
+            continue
+        if previous is None:
+            print('  {:14s} {:5.2f}'.format(label, value))
+        else:
+            loss = (1 - value / previous) * 100 if previous else 0
+            print('  {:14s} {:5.2f}   (-{:.0f}% from previous stage)'.format(
+                label, value, loss))
+        previous = value
+
+    if config['USE_SURFACE_GUARD'] and result.get('bright_fraction') is not None:
+        print('\nPermanently bright surface (urban/bare soil/sand): '
+              '{:.1%} of the sheet'.format(result['bright_fraction']))
+        print('  These pixels are protected from NoData widening and are only')
+        print('  flagged as cloud if brightness rises above their baseline.')
+
+    final = result.get('obs_final') or 0
+    if final < 3:
+        print('\n  WARNING: fewer than 3 valid observations per pixel.')
+        print('  The annual median is unstable. Loosen the masks:')
+        print('    CLOUD_SCORE_THRESH   {} -> {}'.format(
+            config['CLOUD_SCORE_THRESH'], config['CLOUD_SCORE_THRESH'] + 10))
+        print('    SMA_CLOUD_THRESH     {} -> {}'.format(
+            config['SMA_CLOUD_THRESH'], config['SMA_CLOUD_THRESH'] + 10))
+        print('    NODATA_EDGE_DILATION {} -> {}'.format(
+            config['NODATA_EDGE_DILATION'], max(0, config['NODATA_EDGE_DILATION'] - 1)))
+
+    # ---- bands and values --------------------------------------------------
+    print('\nOutput bands: {}'.format(result['n_bands']))
+
+    print('\nMosaic values (mean | valid pixels, 500 m scale):')
+    sample = result['sample']
+    for band in sample_bands:
+        mean = sample.get(band + '_mean')
+        count = sample.get(band + '_count')
+        if mean is None:
+            print('  {:18s} None  (band fully masked)'.format(band))
+        else:
+            print('  {:18s} {:9.1f}  | {} px'.format(band, mean, count))
+
+    # Quick sanity reference.
+    ndvi = sample.get('ndvi_median_mean')
+    if ndvi is not None:
+        print('\n  Expected ndvi_median: ~1700-1900 dense forest,')
+        print('  ~1300-1600 pasture/cropland, ~1000-1100 water/bare soil.')
+        if ndvi < 1200:
+            print('  Low value: possibly residual cloud, or a sheet dominated by'
+                  ' water/bare soil.')
+
+    print('--- END OF INSPECTION ---\n')
+
+
+# =============================================================================
+# 7. MAIN LOOP
+# =============================================================================
+
+def main():
+    ee.Initialize(project=CONFIG['EE_PROJECT'])
+
+    all_bands, reducers = build_band_groups(CONFIG)
+
+    expected = (len(reducers['median']) + len(reducers['median_dry'])
+                + len(reducers['median_wet']) + len(reducers['min'])
+                + len(reducers['max']) + len(reducers['amp'])
+                + len(reducers['stdDev']) + 2)
+
+    print('=' * 70)
+    print('32-DAY MOSAICS - {}'.format(CONFIG['TERRITORY']))
+    print('Source : {}'.format(CONFIG['SOURCE_COLLECTION']))
+    print('Output : {}'.format(CONFIG['OUTPUT_COLLECTION']))
+    print('Years  : {}'.format(CONFIG['YEARS']))
+    print('Bands  : {} input bands, {} output bands'.format(
+        len(all_bands), expected))
+    print('Mode   : {}{}'.format(
+        CONFIG['EXPORT_MODE'], ' (DRY_RUN)' if CONFIG['DRY_RUN'] else ''))
+    print('=' * 70)
+
+    if not CONFIG['DRY_RUN']:
+        ensure_collection(CONFIG['OUTPUT_COLLECTION'])
+
+    existing = list_existing_assets(CONFIG['OUTPUT_COLLECTION'])
+    print('Existing assets: {}\n'.format(len(existing)))
+
+    geometries = get_geometries(CONFIG)
+
+    # In DRY_RUN, inspect the requested sheet instead of the first one.
+    if CONFIG['DRY_RUN'] and CONFIG['DRY_RUN_GRID']:
+        chosen = [(n, g) for n, g in geometries if n == CONFIG['DRY_RUN_GRID']]
+        if not chosen:
+            print('DRY_RUN_GRID "{}" is not in GRID_NAMES.'.format(
+                CONFIG['DRY_RUN_GRID']))
+            sys.exit(1)
+        geometries = chosen
+
+    total = len(geometries) * len(CONFIG['YEARS'])
+    submitted = 0
+    skipped = 0
+    failed = []
+
+    for year in CONFIG['YEARS']:
+        for name, geometry in geometries:
+
+            asset_name = build_asset_name(name, year, CONFIG)
+
+            if asset_name in existing and not CONFIG['OVERWRITE']:
+                skipped += 1
+                continue
+
+            try:
+                mosaic, stages = process(
+                    year, geometry, all_bands, reducers, CONFIG)
+
+                if CONFIG['DRY_RUN']:
+                    print('[{}] {}'.format(year, asset_name))
+                    inspect(year, name, geometry,
+                            mosaic.clip(geometry), stages, CONFIG)
+                    print('DRY_RUN: inspected one sheet and stopped.')
+                    print('Set DRY_RUN = False to export.')
+                    return
+
+                wait_for_slot(CONFIG)
+
+                task = ee.batch.Export.image.toAsset(
+                    image=mosaic,
+                    description=asset_name,
+                    assetId='{}/{}'.format(CONFIG['OUTPUT_COLLECTION'], asset_name),
+                    region=geometry,          # ee.Geometry directly, no getInfo
+                    scale=CONFIG['SCALE'],
+                    crs=CONFIG['CRS'],
+                    maxPixels=CONFIG['MAX_PIXELS'],
+                    pyramidingPolicy={'.default': 'mean'},
+                    overwrite=CONFIG['OVERWRITE'],
+                )
+                task.start()
+
+                submitted += 1
+                print('[{}/{}] submitted: {}'.format(submitted, total, asset_name))
+
+            except ee.EEException as error:
+                message = str(error)
+                # A full queue is fatal: continuing only cascades errors.
+                if 'Too many tasks' in message:
+                    print('\nEE task queue full. Stopping.')
+                    print(message)
+                    sys.exit(1)
+                # Any other error is per tile: record it and move on.
+                failed.append(asset_name)
+                print('ERROR in {}: {}'.format(asset_name, message))
+
+            except Exception as error:
+                failed.append(asset_name)
+                print('UNEXPECTED ERROR in {}: {}'.format(asset_name, error))
+
+    print('\n' + '=' * 70)
+    print('Tasks submitted : {}'.format(submitted))
+    print('Skipped         : {}'.format(skipped))
+    print('Failed          : {}'.format(len(failed)))
+    if failed:
+        print('\nTiles that were NOT submitted:')
+        for item in failed:
+            print('  {}'.format(item))
+    print('\nTrack progress at https://code.earthengine.google.com/tasks')
+    print('=' * 70)
+
+
+if __name__ == '__main__':
+    main()
